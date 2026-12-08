@@ -70,6 +70,25 @@ button, input, select, textarea { font: inherit; }
 .status-pending { color: #9c6915; background: #fff2d6; }
 .status-approved { color: #1b7a4c; background: #ddf5e8; }
 .status-rejected { color: #a53d3d; background: #fde4e4; }
+.period-active { color: #1b7a4c; background: #ddf5e8; }
+.period-upcoming { color: #9c6915; background: #fff2d6; }
+.period-expired { color: #a53d3d; background: #fde4e4; }
+.balance-banner { background: #f8faff; border: 1px solid #e2e9f9; }
+.balance-check-box { background: #f8faff; border: 1px solid #e2e9f9; }
+.admin-nav-pills .nav-link {
+    border-radius: 11px;
+    color: #53617a;
+    background: #fff;
+    border: 1px solid #e6ebf4;
+    font-weight: 600;
+    font-size: .88rem;
+    padding: 9px 16px;
+}
+.admin-nav-pills .nav-link.active {
+    background: #4567e8;
+    border-color: #4567e8;
+    color: #fff;
+}
 .table > :not(caption) > * > * { padding: 13px 10px; border-bottom-color: #edf0f5; vertical-align: middle; }
 .table thead th { color: #8792a5; font-size: .7rem; font-weight: 700; text-transform: uppercase; }
 .table tbody td { color: #53617a; font-size: .84rem; }

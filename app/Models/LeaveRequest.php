@@ -10,6 +10,7 @@ class LeaveRequest extends Model
     protected $fillable = [
         'user_id',
         'leave_type_id',
+        'leave_balance_id',
         'start_date',
         'end_date',
         'total_days',
@@ -36,6 +37,11 @@ class LeaveRequest extends Model
     public function leaveType(): BelongsTo
     {
         return $this->belongsTo(LeaveType::class);
+    }
+
+    public function leaveBalance(): BelongsTo
+    {
+        return $this->belongsTo(LeaveBalance::class);
     }
 
     public function reviewer(): BelongsTo

@@ -3,9 +3,11 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\LeaveBalance;
 use App\Models\LeaveRequest;
 use App\Models\LeaveType;
 use App\Models\User;
+use App\Services\LeaveBalanceService;
 use App\Support\LeaveDayCalculator;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -15,21 +17,26 @@ use Illuminate\Validation\ValidationException;
 
 class LeaveRequestController extends Controller
 {
+    public function __construct(private readonly LeaveBalanceService $balanceService) {}
+
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
+        $this->balanceService->provisionMissingGlobalBalancesForUser($user);
+        $isAdmin = $user->isAdmin();
+
         $requests = LeaveRequest::query()
             ->with(['user:id,name', 'leaveType:id,name,color,deducts_balance', 'reviewer:id,name'])
-            ->when(! $user->isManager(), fn ($query) => $query
+            ->when(! $isAdmin, fn ($query) => $query
                 ->where(fn ($query) => $query
                     ->where('user_id', $user->id)
                     ->orWhere('status', 'approved')))
             ->orderByDesc('start_date')
             ->get();
 
-        $calendarRequests = $requests->map(function (LeaveRequest $leave) use ($user) {
+        $calendarRequests = $requests->map(function (LeaveRequest $leave) use ($user, $isAdmin) {
             $isOwnRequest = $leave->user_id === $user->id;
-            $showEmployee = $user->isManager() || $isOwnRequest;
+            $showEmployee = $isAdmin || $isOwnRequest;
 
             return [
                 'id' => $leave->id,
@@ -47,13 +54,13 @@ class LeaveRequestController extends Controller
                     'leaveType' => $leave->leaveType->name,
                     'totalDays' => $leave->total_days,
                     'reason' => $showEmployee ? $leave->reason : null,
-                    'canReview' => $user->isManager() && $leave->status === 'pending',
+                    'canReview' => $isAdmin && $leave->status === 'pending',
                 ],
             ];
         });
 
         $history = $requests
-            ->filter(fn (LeaveRequest $leave) => $user->isManager() || $leave->user_id === $user->id)
+            ->filter(fn (LeaveRequest $leave) => $isAdmin || $leave->user_id === $user->id)
             ->map(fn (LeaveRequest $leave) => [
                 'id' => $leave->id,
                 'userId' => $leave->user_id,
@@ -65,19 +72,34 @@ class LeaveRequestController extends Controller
                 'reason' => $leave->reason,
                 'status' => $leave->status,
                 'reviewedBy' => $leave->reviewer?->name,
-                'canReview' => $user->isManager() && $leave->status === 'pending',
+                'canReview' => $isAdmin && $leave->status === 'pending',
             ])->values();
-        $reservedDays = LeaveRequest::query()
+
+        $userBalances = LeaveBalance::query()
+            ->with(['user:id,name,email', 'leaveType:id,name,color,deducts_balance'])
             ->where('user_id', $user->id)
-            ->where('status', 'pending')
-            ->whereHas('leaveType', fn ($query) => $query->where('deducts_balance', true))
-            ->sum('total_days');
+            ->orderBy('period_start')
+            ->get();
+
+        $serializedBalances = collect($this->balanceService->serializeBalances($userBalances));
+        $activeBalances = $serializedBalances->where('status_code', 'active')->values();
+        $usableBalances = $serializedBalances->filter(function (array $balance): bool {
+            return $balance['status_code'] === 'active'
+                || ($balance['status_code'] === 'upcoming' && $balance['issued_date'] <= Carbon::today()->toDateString());
+        })->values();
+
+        $remainingDays = (int) $activeBalances->sum('remaining_days');
+        $availableDays = (int) $activeBalances->sum('available_days');
 
         return response()->json([
             'user' => [
-                ...$user->only(['id', 'name', 'email', 'role', 'leave_balance']),
-                'available_balance' => max(0, $user->leave_balance - $reservedDays),
+                ...$user->only(['id', 'name', 'email', 'role']),
+                'is_admin' => $isAdmin,
+                'leave_balance' => $remainingDays,
+                'available_balance' => $availableDays,
             ],
+            'leaveBalances' => $serializedBalances->values(),
+            'activeBalance' => $activeBalances->first() ?? $usableBalances->first(),
             'leaveTypes' => LeaveType::query()->orderBy('name')->get(['id', 'name', 'color', 'deducts_balance']),
             'events' => $calendarRequests,
             'history' => $history,
@@ -97,6 +119,7 @@ class LeaveRequestController extends Controller
         $leave = DB::transaction(function () use ($data, $request) {
             /** @var User $user */
             $user = User::query()->lockForUpdate()->findOrFail($request->user()->id);
+            $this->balanceService->provisionMissingGlobalBalancesForUser($user);
             $start = Carbon::createFromFormat('Y-m-d', $data['start_date']);
             $end = Carbon::createFromFormat('Y-m-d', $data['end_date']);
             $totalDays = LeaveDayCalculator::weekdays($start, $end);
@@ -121,21 +144,23 @@ class LeaveRequestController extends Controller
                 ]);
             }
 
-            $pendingDays = LeaveRequest::query()
-                ->where('user_id', $user->id)
-                ->where('status', 'pending')
-                ->whereHas('leaveType', fn ($query) => $query->where('deducts_balance', true))
-                ->sum('total_days');
+            $leaveBalanceId = null;
 
-            if ($leaveType->deducts_balance && $totalDays > $user->leave_balance - $pendingDays) {
-                throw ValidationException::withMessages([
-                    'leave_type_id' => ['Jumlah hari melebihi sisa kuota setelah memperhitungkan pengajuan yang menunggu.'],
-                ]);
+            if ($leaveType->deducts_balance) {
+                $balance = $this->balanceService->resolveBalanceForSubmission(
+                    $user,
+                    $leaveType,
+                    $start,
+                    $end,
+                    $totalDays,
+                );
+                $leaveBalanceId = $balance->id;
             }
 
             return LeaveRequest::create([
                 ...$data,
                 'user_id' => $user->id,
+                'leave_balance_id' => $leaveBalanceId,
                 'total_days' => $totalDays,
                 'status' => 'pending',
             ]);
@@ -143,51 +168,23 @@ class LeaveRequestController extends Controller
 
         return response()->json([
             'message' => 'Pengajuan cuti berhasil dikirim.',
-            'leaveRequest' => $leave->load(['user:id,name', 'leaveType:id,name,color']),
+            'leaveRequest' => $leave->load(['user:id,name', 'leaveType:id,name,color', 'leaveBalance']),
         ], 201);
     }
 
     public function review(Request $request, LeaveRequest $leaveRequest): JsonResponse
     {
-        abort_unless($request->user()->isManager(), 403, 'Hanya manager yang dapat meninjau pengajuan.');
+        abort_unless($request->user()->isAdmin(), 403, 'Hanya admin yang dapat meninjau pengajuan.');
 
         $data = $request->validate([
             'status' => ['required', 'in:approved,rejected'],
         ]);
 
-        $reviewed = DB::transaction(function () use ($data, $leaveRequest, $request) {
-            $leave = LeaveRequest::query()->lockForUpdate()->with('leaveType')->findOrFail($leaveRequest->id);
-
-            if ($leave->status !== 'pending') {
-                throw ValidationException::withMessages([
-                    'status' => ['Pengajuan ini sudah ditinjau.'],
-                ]);
-            }
-
-            if ($data['status'] === 'approved' && $leave->leaveType->deducts_balance) {
-                $employee = User::query()->lockForUpdate()->findOrFail($leave->user_id);
-
-                if ($employee->leave_balance < $leave->total_days) {
-                    throw ValidationException::withMessages([
-                        'status' => ['Kuota karyawan tidak lagi mencukupi untuk menyetujui pengajuan ini.'],
-                    ]);
-                }
-
-                $employee->decrement('leave_balance', $leave->total_days);
-            }
-
-            $leave->update([
-                'status' => $data['status'],
-                'reviewed_by' => $request->user()->id,
-                'reviewed_at' => now(),
-            ]);
-
-            return $leave;
-        });
+        $reviewed = $this->balanceService->reviewLeaveRequest($leaveRequest, $request->user(), $data['status']);
 
         return response()->json([
             'message' => $reviewed->status === 'approved' ? 'Pengajuan disetujui.' : 'Pengajuan ditolak.',
-            'leaveRequest' => $reviewed->load(['user:id,name', 'leaveType:id,name,color']),
+            'leaveRequest' => $reviewed,
         ]);
     }
 

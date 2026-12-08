@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -25,7 +26,7 @@ class AuthController extends Controller
 
         $request->session()->regenerate();
 
-        return response()->json(['user' => $request->user()]);
+        return response()->json(['user' => $this->serializeUser($request->user())]);
     }
 
     public function logout(Request $request): JsonResponse
@@ -39,6 +40,17 @@ class AuthController extends Controller
 
     public function current(Request $request): JsonResponse
     {
-        return response()->json(['user' => $request->user()]);
+        return response()->json(['user' => $this->serializeUser($request->user())]);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function serializeUser(User $user): array
+    {
+        return [
+            ...$user->only(['id', 'name', 'email', 'role', 'leave_balance']),
+            'is_admin' => $user->isAdmin(),
+        ];
     }
 }
